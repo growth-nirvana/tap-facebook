@@ -53,7 +53,7 @@ def make_stream(too_large_over_days: int):
     stream.__dict__["logger"] = logging.getLogger("test.days_per_job")
     stream.jobs = []
 
-    def run(params):
+    def run(params, account=None):
         since, until = params["time_range"]["since"], params["time_range"]["until"]
         stream.jobs.append((since, until, params["time_increment"]))
         if (pendulum.parse(until) - pendulum.parse(since)).in_days() + 1 > too_large_over_days:

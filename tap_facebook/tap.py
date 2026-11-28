@@ -240,6 +240,15 @@ class TapFacebook(Tap):
             required=False,
         ),
         th.Property(
+            "max_parallel_accounts",
+            th.IntegerType,
+            description=(
+                "Ad accounts read at a time by the insights streams (each account's own "
+                "jobs stay in order). Unset or 1: one account after another."
+            ),
+            required=False,
+        ),
+        th.Property(
             "start_date",
             th.DateTimeType,
             description="The earliest record date to sync",

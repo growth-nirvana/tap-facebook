@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import queue
+import threading
 import time
 import typing as t
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 
 import facebook_business.adobjects.user as fb_user
@@ -96,6 +99,19 @@ def job_windows(
         until = min(since.add(days=size - 1), end)
         yield since, until
         since = until.add(days=1)
+
+
+# Rows waiting between the account threads and the thread that writes them.
+PARALLEL_QUEUE_ROWS = 2000
+
+
+class AccountReadFailed(Exception):
+    """An account thread's error, handed to the thread that writes the rows."""
+
+    def __init__(self, account_id: str, error: BaseException) -> None:
+        super().__init__(account_id, error)
+        self.account_id = account_id
+        self.error = error
 
 
 class InsightsJobTooLarge(Exception):
@@ -203,6 +219,10 @@ class AdsInsightStream(Stream):
         return th.PropertiesList(*properties).to_dict()
 
     def _initialize_client(self) -> None:
+        self._init_api()
+        self.account = self._load_account(self.current_account_id)
+
+    def _init_api(self) -> None:
         FacebookAdsApi.init(
             access_token=self.config["access_token"],
             timeout=300,
@@ -210,13 +230,15 @@ class AdsInsightStream(Stream):
         )
         fb_user.User(fbid="me")
 
-        account_id = self.current_account_id
-        self.account = AdAccount(f"act_{account_id}").api_get()
-        if not self.account:
+    def _load_account(self, account_id: str) -> AdAccount:
+        account = AdAccount(f"act_{account_id}").api_get()
+        if not account:
             msg = f"Couldn't find account with id {account_id}"
             raise RuntimeError(msg)
+        return account
 
-    def _run_job_to_completion(self, params: dict) -> None:
+    def _run_job_to_completion(self, params: dict, account: AdAccount | None = None) -> None:
+        account = account if account is not None else self.account
         max_retries = 5
         base_backoff = 2
         retry_count = 0
@@ -224,7 +246,7 @@ class AdsInsightStream(Stream):
 
         while retry_count < max_retries:
             try:
-                job = self.account.get_insights(
+                job = account.get_insights(
                     params=params,
                     is_async=True,
                 )
@@ -458,6 +480,9 @@ class AdsInsightStream(Stream):
     ) -> t.Iterable[dict | tuple[dict, dict | None]]:
         """Get records from the stream.
 
+        Accounts are read max_parallel_accounts at a time (default 1, one after another). Each
+        account's own jobs stay in order; rows of different accounts interleave.
+
         Args:
             context: The stream context.
 
@@ -472,60 +497,129 @@ class AdsInsightStream(Stream):
         self.logger.info("%s", accounts_to_process)
         self.logger.info("************************************")
 
-        for account_id in accounts_to_process:
-            self.logger.info("********** PROCESSING ACCOUNT **********")
-            self.logger.info("%s", account_id)
+        # The same for every account: read once, before any thread starts.
+        self._init_api()
+        report_start = self._get_start_date(context)
+        columns = self._get_selected_columns()
+        # >>> FIX: Remove breakdowns and run_id from columns
+        columns = [col for col in columns if col not in self._report_definition["breakdowns"] and col != "run_id"]
+
+        workers = max(1, int(self.config.get("max_parallel_accounts") or 1))
+        workers = min(workers, len(accounts_to_process))
+        if workers == 1:
+            for account_id in accounts_to_process:
+                self._current_account_id = account_id
+                yield from self._account_records(account_id, report_start, columns)
+            return
+        self.logger.info("Reading %s accounts, %s at a time", len(accounts_to_process), workers)
+        yield from self._parallel_records(accounts_to_process, report_start, columns, workers)
+
+    def _parallel_records(
+        self,
+        account_ids: list[str],
+        report_start: pendulum.Date,
+        columns: list[str],
+        workers: int,
+    ) -> t.Iterator[dict]:
+        """Every account's rows, `workers` accounts at a time. Rows go through a bounded queue to
+        this (the SDK's) thread, which writes them. The first account to fail stops the others
+        and its error is raised here, naming the account."""
+        rows: queue.Queue = queue.Queue(maxsize=PARALLEL_QUEUE_ROWS)
+        stop = threading.Event()
+        done = object()
+
+        def put(item: t.Any) -> None:
+            while not stop.is_set():
+                try:
+                    rows.put(item, timeout=1)
+                    return
+                except queue.Full:
+                    continue
+
+        def read(account_id: str) -> None:
+            try:
+                for row in self._account_records(account_id, report_start, columns):
+                    if stop.is_set():
+                        return
+                    put(row)
+            except BaseException as exc:  # noqa: BLE001 - handed to the SDK thread
+                put(AccountReadFailed(account_id, exc))
+            finally:
+                put(done)
+
+        pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="insights")
+        try:
+            for account_id in account_ids:
+                pool.submit(read, account_id)
+            remaining = len(account_ids)
+            while remaining:
+                item = rows.get()
+                if item is done:
+                    remaining -= 1
+                elif isinstance(item, AccountReadFailed):
+                    stop.set()
+                    raise RuntimeError(
+                        f"Account act_{item.account_id}: {type(item.error).__name__}: {item.error}"
+                    ) from item.error
+                else:
+                    yield item
+        finally:
+            stop.set()
+            pool.shutdown(wait=True, cancel_futures=True)
+
+    def _account_records(
+        self,
+        account_id: str,
+        report_start: pendulum.Date,
+        columns: list[str],
+    ) -> t.Iterator[dict]:
+        """One account's rows, every job window in order."""
+        self.logger.info("********** PROCESSING ACCOUNT **********")
+        self.logger.info("%s", account_id)
+        self.logger.info("************************************")
+        account = self._load_account(account_id)
+
+        # Handle time increment - can be either days or 'monthly'
+        time_increment = self._report_definition.get("time_increment", "daily")
+        time_increment_days = self._report_definition.get("time_increment_days", 1)
+
+        is_monthly = time_increment == "monthly"
+
+        # Handle end_date being None
+        config_end_date = self.config.get("end_date")
+        if config_end_date is None:
+            self.logger.info("********** END DATE CONFIG **********")
+            self.logger.info("end_date is None, using today's date")
             self.logger.info("************************************")
-            self._current_account_id = account_id
-            self._initialize_client()
+            sync_end_date = pendulum.today().date()
+        else:
+            sync_end_date = pendulum.parse(config_end_date).date()
 
-            # Handle time increment - can be either days or 'monthly'
-            time_increment = self._report_definition.get("time_increment", "daily")
-            time_increment_days = self._report_definition.get("time_increment_days", 1)
-            
-            is_monthly = time_increment == "monthly"
+        account_start = report_start.start_of("month") if is_monthly else report_start
 
-            # Handle end_date being None
-            config_end_date = self.config.get("end_date")
-            if config_end_date is None:
-                self.logger.info("********** END DATE CONFIG **********")
-                self.logger.info("end_date is None, using today's date")
-                self.logger.info("************************************")
-                sync_end_date = pendulum.today().date()
-            else:
-                sync_end_date = pendulum.parse(config_end_date).date()
+        self.logger.info("********** DATE RANGE FOR ACCOUNT **********")
+        self.logger.info(
+            "Account: %s\nFrom: %s\nTo: %s",
+            account_id,
+            account_start.to_date_string(),
+            sync_end_date.to_date_string()
+        )
+        self.logger.info("************************************")
 
-            report_start = self._get_start_date(context)
-            if is_monthly:
-                report_start = report_start.start_of('month')
-
-            self.logger.info("********** DATE RANGE FOR ACCOUNT **********")
-            self.logger.info(
-                "Account: %s\nFrom: %s\nTo: %s", 
-                account_id,
-                report_start.to_date_string(),
-                sync_end_date.to_date_string()
+        days_per_job = int(
+            self._report_definition.get("days_per_job")
+            or self.config.get("days_per_job")
+            or time_increment_days
+        )
+        for since, until in job_windows(account_start, sync_end_date, days_per_job, time_increment_days, is_monthly):
+            yield from self._fetch_window(
+                since,
+                until,
+                columns,
+                time_increment="monthly" if is_monthly else time_increment_days,
+                min_days=31 if is_monthly else time_increment_days,
+                account=account,
             )
-            self.logger.info("************************************")
-
-            columns = self._get_selected_columns()
-
-            # >>> FIX: Remove breakdowns and run_id from columns
-            columns = [col for col in columns if col not in self._report_definition["breakdowns"] and col != "run_id"]
-
-            days_per_job = int(
-                self._report_definition.get("days_per_job")
-                or self.config.get("days_per_job")
-                or time_increment_days
-            )
-            for since, until in job_windows(report_start, sync_end_date, days_per_job, time_increment_days, is_monthly):
-                yield from self._fetch_window(
-                    since,
-                    until,
-                    columns,
-                    time_increment="monthly" if is_monthly else time_increment_days,
-                    min_days=31 if is_monthly else time_increment_days,
-                )
 
     def _fetch_window(
         self,
@@ -535,6 +629,7 @@ class AdsInsightStream(Stream):
         *,
         time_increment: int | str,
         min_days: int,
+        account: AdAccount | None = None,
     ) -> t.Iterator[dict]:
         """One async job for since..until (inclusive). When Meta says it is too much data, or
         it does not finish in time, the window is split in two (on increment boundaries)."""
@@ -564,7 +659,7 @@ class AdsInsightStream(Stream):
         self.logger.info("************************************")
         days = (until - since).in_days() + 1
         try:
-            job = self._run_job_to_completion(params)  # type: ignore[func-returns-value]
+            job = self._run_job_to_completion(params, account=account)  # type: ignore[func-returns-value]
         except InsightsJobTooLarge as exc:
             if days <= min_days:
                 raise RuntimeError(f"Insights job for {since} - {until} failed: {exc}") from exc
@@ -574,8 +669,8 @@ class AdsInsightStream(Stream):
                 "Insights job for %s - %s asked for too much (%s); splitting into %s - %s and %s - %s.",
                 since, until, exc, since, middle, middle.add(days=1), until,
             )
-            yield from self._fetch_window(since, middle, columns, time_increment=time_increment, min_days=min_days)
-            yield from self._fetch_window(middle.add(days=1), until, columns, time_increment=time_increment, min_days=min_days)
+            yield from self._fetch_window(since, middle, columns, time_increment=time_increment, min_days=min_days, account=account)
+            yield from self._fetch_window(middle.add(days=1), until, columns, time_increment=time_increment, min_days=min_days, account=account)
             return
         if job is None:
             return  # skipped for a known non-retryable request issue
