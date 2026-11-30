@@ -73,7 +73,7 @@ class AdImages(FacebookStream):
     ).to_dict()
 
     def get_url_params(self, context, next_page_token):
-        params = {"limit": 25}
+        params = {"limit": self.page_limit}
         if next_page_token is not None:
             params["after"] = next_page_token
         return params
