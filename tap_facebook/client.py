@@ -7,7 +7,8 @@ import json
 import typing as t
 from datetime import datetime
 from http import HTTPStatus
-from urllib.parse import urlparse
+import time
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 import uuid
 
 import pendulum
@@ -16,6 +17,8 @@ from singer_sdk.authenticators import BearerTokenAuthenticator
 from singer_sdk.exceptions import FatalAPIError, RetriableAPIError
 from singer_sdk.helpers.jsonpath import extract_jsonpath
 from singer_sdk.streams import RESTStream
+
+from tap_facebook import throttle
 
 if t.TYPE_CHECKING:
     import requests
@@ -30,6 +33,10 @@ class FacebookStream(RESTStream):
 
     # Class variable to store the run_id shared across all streams
     _shared_run_id = None
+
+    # Rows asked for per page. Halved (down to 1) for the rest of an account when Meta answers
+    # "Please reduce the amount of data you're asking for" (throttle.wants_smaller_page).
+    page_size = 25
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -113,7 +120,7 @@ class FacebookStream(RESTStream):
         Returns:
             A dictionary of URL query parameters.
         """
-        params: dict = {"limit": 25}
+        params: dict = {"limit": self.page_limit}
         if next_page_token is not None:
             params["after"] = next_page_token
         if self.replication_key:
@@ -144,7 +151,7 @@ class FacebookStream(RESTStream):
         error_message = error_json.get("message", "")
         is_transient = error_json.get("is_transient", False)
 
-        retryable_codes = {1, 2, 4, 17, 32, 341, 368, 613}
+        retryable_codes = {368, *throttle.TRANSIENT_CODES, *throttle.THROTTLE_CODES}
 
         # Handle specific case of inaccessible/deleted objects (code 100, subcode 33)
         if error_code == 100 and error_subcode == 33:
@@ -164,7 +171,9 @@ class FacebookStream(RESTStream):
 
         if (
             status_code >= 500
+            or status_code == 429
             or error_code in retryable_codes
+            or error_subcode in throttle.TRANSIENT_SUBCODES
             or is_transient
             or "temporarily" in error_message.lower()
             or "too many calls" in error_message.lower()
@@ -205,16 +214,79 @@ class FacebookStream(RESTStream):
         """
         return 20
 
-    def backoff_wait_generator(self) -> t.Iterator[float]:
+    def backoff_wait_generator(self) -> t.Generator[float, t.Any, None]:
+        """Waits between tries of a failed request. backoff sends each failure in: a rate limit
+        (throttle.THROTTLE_CODES, HTTP 429) waits minutes, at least what Meta's usage headers
+        say; a passing error (5xx, codes 1 and 2) waits seconds, doubling up to 5 minutes."""
         max_retries = self.backoff_max_tries()
-        base = 2
-        max_sleep = 300  # 5 minutes max sleep
-        for i in range(max_retries):
-            wait = min(base ** i, max_sleep)
-            jitter = random.uniform(0, 1)
-            wait += jitter
-            self.logger.warning(f"Retry attempt {i+1}/{max_retries} - sleeping for {wait} seconds")
-            yield wait
+        failure = yield 0.0  # primed by backoff before the first try (value unused)
+        attempt = 0
+        while True:
+            response = getattr(failure, "response", None)
+            error = throttle.error_of(response)
+            status = getattr(response, "status_code", None)
+            throttled = throttle.is_throttle(error.get("code"), error.get("error_subcode"), status)
+            headers = getattr(response, "headers", None)
+            wait = throttle.retry_wait(attempt, throttled=throttled, headers=headers)
+            self.logger.warning(
+                "Retry %d/%d in %.0f s (%s): %s",
+                attempt + 1,
+                max_retries - 1,
+                wait,
+                "rate limited" if throttled else "passing error",
+                failure,
+            )
+            attempt += 1
+            failure = yield wait
+
+    def _request(self, prepared_request: requests.PreparedRequest, context: Context | None) -> requests.Response:
+        """Send a request; ask for a smaller page while Meta says it is too much data, and slow
+        down while Meta's usage headers say a limit is close."""
+        while True:
+            try:
+                response = super()._request(prepared_request, context)
+            except RetriableAPIError as exc:
+                if self._ask_for_less(prepared_request, exc.response):
+                    continue
+                raise
+            wait, why = throttle.pause_before_next_call(response.headers)
+            if wait > 0:
+                self.logger.warning("Meta usage is high (%s): waiting %.0f s before the next call", why, wait)
+                time.sleep(wait)
+            return response
+
+    @property
+    def page_limit(self) -> int:
+        return int(self.__dict__.get("_page_limit") or self.page_size)
+
+    def _ask_for_less(self, prepared_request: requests.PreparedRequest, response: requests.Response | None) -> bool:
+        """Halve the request's page size when Meta answered "reduce the amount of data"; False
+        when that is not the answer or the page is already one row."""
+        error = throttle.error_of(response)
+        status = getattr(response, "status_code", None)
+        if not throttle.wants_smaller_page(status, error.get("code"), error.get("message")):
+            return False
+        url = urlparse(prepared_request.url or "")
+        query = dict(parse_qsl(url.query, keep_blank_values=True))
+        try:
+            limit = int(query.get("limit") or self.page_limit)
+        except ValueError:
+            return False
+        if limit <= 1:
+            return False
+        smaller = max(1, limit // 2)
+        query["limit"] = str(smaller)
+        prepared_request.prepare_url(urlunparse(url._replace(query=urlencode(query))), None)
+        self.__dict__["_page_limit"] = smaller
+        self.logger.warning(
+            "Meta asked for less data on %s (code 1: %s): pages of %d rows instead of %d for account %s",
+            url.path,
+            error.get("message"),
+            smaller,
+            limit,
+            self.current_account_id,
+        )
+        return True
 
     def get_records(
         self,
@@ -233,6 +305,7 @@ class FacebookStream(RESTStream):
         for account_id in accounts_to_process:
             self.logger.info("Starting to process account: %s", account_id)
             self._current_account_id = account_id
+            self.__dict__.pop("_page_limit", None)  # each account starts from the full page size
             
             # Get the current run_id
             current_run_id = self.run_id
@@ -265,7 +338,7 @@ class IncrementalFacebookStream(FacebookStream, metaclass=abc.ABCMeta):
         Returns:
             A dictionary of URL query parameters.
         """
-        params: dict = {"limit": 25}
+        params: dict = {"limit": self.page_limit}
         if next_page_token is not None:
             params["after"] = next_page_token
         if self.replication_key:

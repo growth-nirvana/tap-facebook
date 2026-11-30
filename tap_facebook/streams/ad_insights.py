@@ -24,6 +24,8 @@ from singer_sdk import typing as th
 
 from singer_sdk.streams.core import REPLICATION_INCREMENTAL, Stream
 
+from tap_facebook import throttle
+
 if t.TYPE_CHECKING:
     from singer_sdk.helpers.types import Context
 
@@ -70,8 +72,8 @@ EXCLUDED_FIELDS = [
 SLEEP_TIME_INCREMENT = 5
 INSIGHTS_MAX_WAIT_TO_START_SECONDS = 5 * 60
 INSIGHTS_MAX_WAIT_TO_FINISH_SECONDS = 30 * 60
-INSIGHTS_RESULT_MAX_RETRIES = 5
-INSIGHTS_RETRYABLE_CODES = {1, 2, 4, 17, 32, 341, 368, 613}
+INSIGHTS_RESULT_MAX_RETRIES = 8
+INSIGHTS_RETRYABLE_CODES = {368, *throttle.TRANSIENT_CODES, *throttle.THROTTLE_CODES}
 # Meta's "please reduce the amount of data you're asking for" (code 100).
 INSIGHTS_TOO_MUCH_DATA_SUBCODE = 1487534
 INSIGHTS_RESULT_PAGE_SIZE = 500
@@ -237,9 +239,22 @@ class AdsInsightStream(Stream):
             raise RuntimeError(msg)
         return account
 
+    def _retry_wait(self, retry_count: int, fb_err: FacebookRequestError | None) -> float:
+        """Seconds before the next try (retry_count counts from 1): minutes for a rate limit, at
+        least what Meta's usage headers name; seconds for a passing error (throttle.retry_wait)."""
+        if fb_err is None:
+            return throttle.retry_wait(retry_count - 1, throttled=False)
+        info = self._extract_facebook_error_info(fb_err)
+        status_attr = getattr(fb_err, "http_status", None)
+        status = status_attr() if callable(status_attr) else status_attr
+        headers_attr = getattr(fb_err, "http_headers", None)
+        headers = headers_attr() if callable(headers_attr) else headers_attr
+        throttled = throttle.is_throttle(info.get("code"), info.get("error_subcode"), status if isinstance(status, int) else None)
+        return throttle.retry_wait(retry_count - 1, throttled=throttled, headers=headers)
+
     def _run_job_to_completion(self, params: dict, account: AdAccount | None = None) -> None:
         account = account if account is not None else self.account
-        max_retries = 5
+        max_retries = 8
         base_backoff = 2
         retry_count = 0
         retryable_codes = INSIGHTS_RETRYABLE_CODES
@@ -268,7 +283,7 @@ class AdsInsightStream(Stream):
 
                         if is_transient or code in retryable_codes:
                             retry_count += 1
-                            sleep_time = min(base_backoff ** retry_count, 300)
+                            sleep_time = self._retry_wait(retry_count, fb_err)
                             self.logger.warning(
                                 "Retryable Facebook error (code %s): %s. Retrying %d/%d after %s seconds.",
                                 code, message, retry_count, max_retries, sleep_time
@@ -334,7 +349,7 @@ class AdsInsightStream(Stream):
                 if retry_count >= max_retries:
                     self.logger.error("Job failed after all retries. Error: %s", str(e))
                     raise
-                sleep_time = min(base_backoff ** retry_count, 300)
+                sleep_time = self._retry_wait(retry_count, e if isinstance(e, FacebookRequestError) else None)
                 self.logger.warning("Outer retry after error: %s. Retrying %d/%d after %s seconds.",
                                     str(e), retry_count, max_retries, sleep_time)
                 time.sleep(sleep_time)
@@ -386,7 +401,6 @@ class AdsInsightStream(Stream):
         until: str,
     ) -> t.Iterator[dict]:
         """Yield job results with retry for transient Facebook API failures."""
-        base_backoff = 2
 
         for attempt in range(1, INSIGHTS_RESULT_MAX_RETRIES + 1):
             try:
@@ -398,7 +412,7 @@ class AdsInsightStream(Stream):
                 if not is_retryable or attempt >= INSIGHTS_RESULT_MAX_RETRIES:
                     raise
 
-                sleep_time = min(base_backoff ** attempt, 300)
+                sleep_time = self._retry_wait(attempt, fb_err)
                 self.logger.warning(
                     "Transient error while fetching results for %s - %s (code=%s): %s. "
                     "Retrying %d/%d after %s seconds.",
