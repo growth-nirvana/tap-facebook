@@ -11,6 +11,7 @@ if t.TYPE_CHECKING:
     from tap_facebook.client import FacebookStream
 
 from tap_facebook.streams import (
+    AdAccountActivitiesStream,
     AdAccountsStream,
     AdCreativeImagesStream,
     AdImages,
@@ -39,6 +40,7 @@ STREAM_TYPES = [
     AdVideos,
     AdPreviewsStream,
     AdCreativeImagesStream,
+    AdAccountActivitiesStream,
 ]
 
 DEFAULT_INSIGHT_REPORT = {
@@ -245,6 +247,20 @@ class TapFacebook(Tap):
             description=(
                 "Ad accounts read at a time by the insights streams (each account's own "
                 "jobs stay in order). Unset or 1: one account after another."
+            ),
+            required=False,
+        ),
+        th.Property(
+            "stream_windows",
+            th.ObjectType(additional_properties=th.ObjectType(
+                th.Property("start_date", th.DateType),
+                th.Property("end_date", th.DateType),
+                th.Property("history", th.BooleanType),
+            )),
+            description=(
+                "Per stream, its own window instead of start_date / end_date, set by the runner from the "
+                "stream's sync policy: {start_date, end_date}, or {history: true} for everything Meta keeps "
+                "(ad_account_activities)."
             ),
             required=False,
         ),
