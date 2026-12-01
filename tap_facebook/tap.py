@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import typing as t
 
 from singer_sdk import Tap
@@ -10,6 +11,7 @@ from singer_sdk import typing as th  # JSON schema typing helpers
 if t.TYPE_CHECKING:
     from tap_facebook.client import FacebookStream
 
+from tap_facebook.streams.ad_insights import JobPrefetcher
 from tap_facebook.streams import (
     AdAccountActivitiesStream,
     AdAccountsStream,
@@ -251,6 +253,34 @@ class TapFacebook(Tap):
             required=False,
         ),
         th.Property(
+            "max_parallel_jobs",
+            th.IntegerType,
+            description=(
+                "Insights jobs of one ad account read at a time (its job windows). Unset or 1: "
+                "one window after another, in order."
+            ),
+            required=False,
+        ),
+        th.Property(
+            "max_jobs_in_flight",
+            th.IntegerType,
+            description=(
+                "Insights jobs read at a time over all ad accounts of a report, when "
+                "max_parallel_jobs is above 1. Default 12."
+            ),
+            required=False,
+        ),
+        th.Property(
+            "insights_jobs_ahead",
+            th.IntegerType,
+            description=(
+                "Insights jobs of the reports still to come started ahead, so Meta's waits "
+                "overlap the reading of earlier ones (at most twice this many started and not "
+                "yet read). Unset or 0: none."
+            ),
+            required=False,
+        ),
+        th.Property(
             "stream_windows",
             th.ObjectType(additional_properties=th.ObjectType(
                 th.Property("start_date", th.DateType),
@@ -275,6 +305,36 @@ class TapFacebook(Tap):
             description="The latest record date to sync",
         ),
     ).to_dict()
+
+    def sync_all(self) -> None:
+        """Every stream, as the SDK syncs them, with the insights jobs of the reports to come
+        started ahead (insights_jobs_ahead) and a cap on insights jobs read at once."""
+        self.insights_inflight = threading.BoundedSemaphore(int(self.config.get("max_jobs_in_flight") or 12))
+        self.insights_prefetcher = None
+        ahead = int(self.config.get("insights_jobs_ahead") or 0)
+        if ahead > 0:
+            stop = threading.Event()
+            plan = []
+            for stream in self.streams.values():
+                if isinstance(stream, AdsInsightStream) and stream.selected:
+                    if not plan:
+                        stream._init_api()  # noqa: SLF001
+                    try:
+                        plan.extend(stream.prefetch_plan(stop))
+                    except Exception as exc:  # noqa: BLE001 - the stream then runs its own jobs
+                        self.logger.warning("Not starting %s's insights jobs ahead: %s", stream.name, exc)
+            if plan:
+                prefetcher = JobPrefetcher(ahead, ahead * 2, self.logger)
+                prefetcher.stop = stop
+                self.logger.info("Starting up to %s of %s insights jobs ahead", ahead, len(plan))
+                prefetcher.start(plan)
+                self.insights_prefetcher = prefetcher
+        try:
+            super().sync_all()
+        finally:
+            if self.insights_prefetcher is not None:
+                self.logger.info("Insights jobs started ahead and used: %s", self.insights_prefetcher.taken)
+                self.insights_prefetcher.close()
 
     def discover_streams(self) -> list[FacebookStream | AdsInsightStream]:
         """Return a list of discovered streams.

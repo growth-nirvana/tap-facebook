@@ -12,6 +12,7 @@ from functools import lru_cache
 import facebook_business.adobjects.user as fb_user
 import pendulum
 import json
+import requests
 from facebook_business.adobjects.adaccount import AdAccount
 from facebook_business.adobjects.adreportrun import AdReportRun
 from facebook_business.adobjects.adsactionstats import AdsActionStats
@@ -103,8 +104,10 @@ def job_windows(
         since = until.add(days=1)
 
 
-# Rows waiting between the account threads and the thread that writes them.
+# Rows waiting between the reading threads and the thread that writes them.
 PARALLEL_QUEUE_ROWS = 2000
+# Connections kept open to Meta (reading threads, jobs started ahead).
+HTTP_POOL_SIZE = 32
 
 
 class AccountReadFailed(Exception):
@@ -225,11 +228,15 @@ class AdsInsightStream(Stream):
         self.account = self._load_account(self.current_account_id)
 
     def _init_api(self) -> None:
-        FacebookAdsApi.init(
+        api = FacebookAdsApi.init(
             access_token=self.config["access_token"],
             timeout=300,
             api_version=self.config["api_version"],
         )
+        # Jobs and their result pages are read from several threads at once.
+        session = getattr(getattr(api, "_session", None), "requests", None)
+        if session is not None:
+            session.mount("https://", requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=HTTP_POOL_SIZE))
         fb_user.User(fbid="me")
 
     def _load_account(self, account_id: str) -> AdAccount:
@@ -252,7 +259,12 @@ class AdsInsightStream(Stream):
         throttled = throttle.is_throttle(info.get("code"), info.get("error_subcode"), status if isinstance(status, int) else None)
         return throttle.retry_wait(retry_count - 1, throttled=throttled, headers=headers)
 
-    def _run_job_to_completion(self, params: dict, account: AdAccount | None = None) -> None:
+    def _run_job_to_completion(
+        self,
+        params: dict,
+        account: AdAccount | None = None,
+        stop: threading.Event | None = None,
+    ) -> None:
         account = account if account is not None else self.account
         max_retries = 8
         base_backoff = 2
@@ -339,6 +351,8 @@ class AdsInsightStream(Stream):
                             f"Insights job {job_id} did not complete after {INSIGHTS_MAX_WAIT_TO_FINISH_SECONDS // 60} minutes."
                         )
 
+                    if stop is not None and stop.is_set():
+                        raise JobCancelled(job_id)
                     self.logger.info("Sleeping for %s seconds...", SLEEP_TIME_INCREMENT)
                     time.sleep(SLEEP_TIME_INCREMENT)
 
@@ -448,12 +462,15 @@ class AdsInsightStream(Stream):
     def _get_start_date(
         self,
         context: Context | None,
+        starting_value: str | None = None,
     ) -> pendulum.Date:
         lookback_window = self._report_definition["lookback_window"]
 
         config_start_date = pendulum.parse(self.config["start_date"]).date()  # type: ignore[union-attr]
+        if starting_value is None:
+            starting_value = self.get_starting_replication_key_value(context)
         incremental_start_date = pendulum.parse(  # type: ignore[union-attr]
-            self.get_starting_replication_key_value(context),  # type: ignore[arg-type]
+            starting_value,  # type: ignore[arg-type]
         ).date()
         lookback_start_date = incremental_start_date.subtract(days=lookback_window)
 
@@ -494,8 +511,10 @@ class AdsInsightStream(Stream):
     ) -> t.Iterable[dict | tuple[dict, dict | None]]:
         """Get records from the stream.
 
-        Accounts are read max_parallel_accounts at a time (default 1, one after another). Each
-        account's own jobs stay in order; rows of different accounts interleave.
+        Accounts are read max_parallel_accounts at a time (default 1, one after another), and
+        each account's job windows max_parallel_jobs at a time (default 1, in order). With both
+        at 1 rows come account by account, window by window; otherwise they interleave. Only
+        this (the SDK's) thread writes them.
 
         Args:
             context: The stream context.
@@ -503,10 +522,8 @@ class AdsInsightStream(Stream):
         Yields:
             A record from the stream.
         """
-        # Process accounts - either from account_ids or single account_id
-        account_ids_str = self.config.get("account_ids", "")
-        accounts_to_process = [aid.strip() for aid in account_ids_str.split(",") if aid.strip()] if account_ids_str else [self.config["account_id"]]
-        
+        accounts_to_process = self._account_ids()
+
         self.logger.info("********** ACCOUNTS TO PROCESS **********")
         self.logger.info("%s", accounts_to_process)
         self.logger.info("************************************")
@@ -514,19 +531,40 @@ class AdsInsightStream(Stream):
         # The same for every account: read once, before any thread starts.
         self._init_api()
         report_start = self._get_start_date(context)
-        columns = self._get_selected_columns()
-        # >>> FIX: Remove breakdowns and run_id from columns
-        columns = [col for col in columns if col not in self._report_definition["breakdowns"] and col != "run_id"]
+        columns = self._report_columns()
 
         workers = max(1, int(self.config.get("max_parallel_accounts") or 1))
         workers = min(workers, len(accounts_to_process))
-        if workers == 1:
-            for account_id in accounts_to_process:
-                self._current_account_id = account_id
-                yield from self._account_records(account_id, report_start, columns)
-            return
-        self.logger.info("Reading %s accounts, %s at a time", len(accounts_to_process), workers)
-        yield from self._parallel_records(accounts_to_process, report_start, columns, workers)
+        try:
+            if workers == 1:
+                for account_id in accounts_to_process:
+                    self._current_account_id = account_id
+                    yield from self._account_records(account_id, report_start, columns)
+                return
+            self.logger.info("Reading %s accounts, %s at a time", len(accounts_to_process), workers)
+            yield from self._parallel_records(accounts_to_process, report_start, columns, workers)
+        finally:
+            prefetcher = self._prefetcher()
+            if prefetcher is not None:
+                prefetcher.forget(self.name)
+
+    def _account_ids(self) -> list[str]:
+        account_ids_str = self.config.get("account_ids", "")
+        if account_ids_str:
+            return [aid.strip() for aid in account_ids_str.split(",") if aid.strip()]
+        return [self.config["account_id"]]
+
+    def _report_columns(self) -> list[str]:
+        columns = self._get_selected_columns()
+        # Breakdowns and run_id are not fields Meta takes.
+        return [col for col in columns if col not in self._report_definition["breakdowns"] and col != "run_id"]
+
+    def _tap_attr(self, name: str) -> t.Any:
+        tap = self.__dict__.get("_tap")
+        return getattr(tap, name, None) if tap is not None else None
+
+    def _prefetcher(self) -> JobPrefetcher | None:
+        return self._tap_attr("insights_prefetcher")
 
     def _parallel_records(
         self,
@@ -535,51 +573,42 @@ class AdsInsightStream(Stream):
         columns: list[str],
         workers: int,
     ) -> t.Iterator[dict]:
-        """Every account's rows, `workers` accounts at a time. Rows go through a bounded queue to
-        this (the SDK's) thread, which writes them. The first account to fail stops the others
-        and its error is raised here, naming the account."""
-        rows: queue.Queue = queue.Queue(maxsize=PARALLEL_QUEUE_ROWS)
-        stop = threading.Event()
-        done = object()
+        """Every account's rows, `workers` accounts at a time. The first account to fail stops
+        the others and its error is raised here, naming the account."""
+        producers = [
+            (account_id, lambda a=account_id: self._account_records(a, report_start, columns))
+            for account_id in account_ids
+        ]
 
-        def put(item: t.Any) -> None:
-            while not stop.is_set():
-                try:
-                    rows.put(item, timeout=1)
-                    return
-                except queue.Full:
-                    continue
+        def wrap(account_id: str, error: BaseException) -> BaseException:
+            return RuntimeError(f"Account act_{account_id}: {type(error).__name__}: {error}")
 
-        def read(account_id: str) -> None:
-            try:
-                for row in self._account_records(account_id, report_start, columns):
-                    if stop.is_set():
-                        return
-                    put(row)
-            except BaseException as exc:  # noqa: BLE001 - handed to the SDK thread
-                put(AccountReadFailed(account_id, exc))
-            finally:
-                put(done)
+        yield from interleave(producers, workers, wrap)
 
-        pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="insights")
-        try:
-            for account_id in account_ids:
-                pool.submit(read, account_id)
-            remaining = len(account_ids)
-            while remaining:
-                item = rows.get()
-                if item is done:
-                    remaining -= 1
-                elif isinstance(item, AccountReadFailed):
-                    stop.set()
-                    raise RuntimeError(
-                        f"Account act_{item.account_id}: {type(item.error).__name__}: {item.error}"
-                    ) from item.error
-                else:
-                    yield item
-        finally:
-            stop.set()
-            pool.shutdown(wait=True, cancel_futures=True)
+    def _windows(self, report_start: pendulum.Date) -> list[tuple[pendulum.Date, pendulum.Date, int | str, int]]:
+        """The report's job windows: (since, until, time_increment, min_days), the same for every
+        account."""
+        time_increment = self._report_definition.get("time_increment", "daily")
+        time_increment_days = self._report_definition.get("time_increment_days", 1)
+        is_monthly = time_increment == "monthly"
+
+        config_end_date = self.config.get("end_date")
+        sync_end_date = pendulum.today().date() if config_end_date is None else pendulum.parse(config_end_date).date()
+        start = report_start.start_of("month") if is_monthly else report_start
+        days_per_job = int(
+            self._report_definition.get("days_per_job")
+            or self.config.get("days_per_job")
+            or time_increment_days
+        )
+        return [
+            (
+                since,
+                until,
+                "monthly" if is_monthly else time_increment_days,
+                31 if is_monthly else time_increment_days,
+            )
+            for since, until in job_windows(start, sync_end_date, days_per_job, time_increment_days, is_monthly)
+        ]
 
     def _account_records(
         self,
@@ -587,77 +616,66 @@ class AdsInsightStream(Stream):
         report_start: pendulum.Date,
         columns: list[str],
     ) -> t.Iterator[dict]:
-        """One account's rows, every job window in order."""
+        """One account's rows: its job windows in order, or max_parallel_jobs at a time."""
         self.logger.info("********** PROCESSING ACCOUNT **********")
         self.logger.info("%s", account_id)
         self.logger.info("************************************")
         account = self._load_account(account_id)
+        windows = self._windows(report_start)
+        if windows:
+            self.logger.info(
+                "Account %s: %s to %s in %s jobs",
+                account_id, windows[0][0].to_date_string(), windows[-1][1].to_date_string(), len(windows),
+            )
 
-        # Handle time increment - can be either days or 'monthly'
-        time_increment = self._report_definition.get("time_increment", "daily")
-        time_increment_days = self._report_definition.get("time_increment_days", 1)
-
-        is_monthly = time_increment == "monthly"
-
-        # Handle end_date being None
-        config_end_date = self.config.get("end_date")
-        if config_end_date is None:
-            self.logger.info("********** END DATE CONFIG **********")
-            self.logger.info("end_date is None, using today's date")
-            self.logger.info("************************************")
-            sync_end_date = pendulum.today().date()
-        else:
-            sync_end_date = pendulum.parse(config_end_date).date()
-
-        account_start = report_start.start_of("month") if is_monthly else report_start
-
-        self.logger.info("********** DATE RANGE FOR ACCOUNT **********")
-        self.logger.info(
-            "Account: %s\nFrom: %s\nTo: %s",
-            account_id,
-            account_start.to_date_string(),
-            sync_end_date.to_date_string()
-        )
-        self.logger.info("************************************")
-
-        days_per_job = int(
-            self._report_definition.get("days_per_job")
-            or self.config.get("days_per_job")
-            or time_increment_days
-        )
-        for since, until in job_windows(account_start, sync_end_date, days_per_job, time_increment_days, is_monthly):
+        def window(since: pendulum.Date, until: pendulum.Date, increment: int | str, min_days: int) -> t.Iterator[dict]:
             yield from self._fetch_window(
                 since,
                 until,
                 columns,
-                time_increment="monthly" if is_monthly else time_increment_days,
-                min_days=31 if is_monthly else time_increment_days,
+                time_increment=increment,
+                min_days=min_days,
                 account=account,
+                key=(self.name, account_id, since.to_date_string(), until.to_date_string()),
             )
 
-    def _fetch_window(
+        jobs = max(1, int(self.config.get("max_parallel_jobs") or 1))
+        jobs = min(jobs, len(windows))
+        if jobs <= 1:
+            for since, until, increment, min_days in windows:
+                yield from window(since, until, increment, min_days)
+            return
+
+        inflight = self._tap_attr("insights_inflight")
+
+        def gated(*args: t.Any) -> t.Iterator[dict]:
+            if inflight is None:
+                yield from window(*args)
+                return
+            inflight.acquire()
+            try:
+                yield from window(*args)
+            finally:
+                inflight.release()
+
+        producers = [(w[:2], lambda w=w: gated(*w)) for w in windows]
+        yield from interleave(producers, jobs, lambda _label, error: error)
+
+    def _params(
         self,
         since: pendulum.Date,
         until: pendulum.Date,
         columns: list[str],
-        *,
         time_increment: int | str,
-        min_days: int,
-        account: AdAccount | None = None,
-    ) -> t.Iterator[dict]:
-        """One async job for since..until (inclusive). When Meta says it is too much data, or
-        it does not finish in time, the window is split in two (on increment boundaries)."""
-        self.logger.info("********** FETCHING DATE RANGE **********")
-        self.logger.info("From: %s\nTo: %s", since, until)
-        self.logger.info("************************************")
-        params = {
+    ) -> dict:
+        return {
             "level": self._report_definition["level"],
             "action_breakdowns": self._report_definition["action_breakdowns"],
             "action_report_time": self._report_definition["action_report_time"],
             "breakdowns": self._report_definition["breakdowns"],
             "fields": columns,
             "time_increment": time_increment,
-            "limit": 100,
+            "limit": INSIGHTS_RESULT_PAGE_SIZE,
             "action_attribution_windows": [
                 self._report_definition["action_attribution_windows_view"],
                 self._report_definition["action_attribution_windows_click"],
@@ -668,12 +686,65 @@ class AdsInsightStream(Stream):
                 "until": until.to_date_string(),
             },
         }
-        self.logger.info("********** API REQUEST PARAMS **********")
-        self.logger.info("%s", params)
+
+    def prefetch_plan(self, stop: threading.Event) -> list[tuple[tuple, t.Callable[[], t.Any]]]:
+        """This report's top-level jobs for every account, as (key, start-and-wait), window by
+        window across the accounts: what get_records will ask for, so they can start early."""
+        accounts = self._account_ids()
+        starting_value = self._bookmark_preview()
+        if not starting_value:
+            return []
+        report_start = self._get_start_date(None, starting_value=starting_value)
+        columns = self._report_columns()
+        plan = []
+        for since, until, increment, _min_days in self._windows(report_start):
+            params = self._params(since, until, columns, increment)
+            for account_id in accounts:
+                key = (self.name, account_id, since.to_date_string(), until.to_date_string())
+                plan.append((
+                    key,
+                    lambda p=params, a=account_id: self._run_job_to_completion(p, account=AdAccount(f"act_{a}"), stop=stop),
+                ))
+        return plan
+
+    def _bookmark_preview(self) -> str | None:
+        """The starting value the SDK will write when this stream syncs (its bookmark, or
+        start_date when that is later), read without writing it."""
+        state = (self.tap_state.get("bookmarks") or {}).get(self.name) or {}
+        value = None
+        if state.get("replication_key") == self.replication_key:
+            value = state.get("replication_key_value")
+        start = self.config.get("start_date")
+        if start:
+            value = self.compare_start_date(value, start) if value else start
+        return value
+
+    def _fetch_window(
+        self,
+        since: pendulum.Date,
+        until: pendulum.Date,
+        columns: list[str],
+        *,
+        time_increment: int | str,
+        min_days: int,
+        account: AdAccount | None = None,
+        key: tuple | None = None,
+    ) -> t.Iterator[dict]:
+        """One async job for since..until (inclusive). When Meta says it is too much data, or
+        it does not finish in time, the window is split in two (on increment boundaries). A job
+        the prefetcher already started (by key) is used when it has."""
+        self.logger.info("********** FETCHING DATE RANGE **********")
+        self.logger.info("From: %s\nTo: %s", since, until)
         self.logger.info("************************************")
+        params = self._params(since, until, columns, time_increment)
         days = (until - since).in_days() + 1
+        prefetcher = self._prefetcher() if key is not None else None
         try:
-            job = self._run_job_to_completion(params, account=account)  # type: ignore[func-returns-value]
+            taken, job = prefetcher.take(key) if prefetcher is not None else (False, None)
+            if taken:
+                self.logger.info("Insights job for %s - %s was started ahead.", since, until)
+            else:
+                job = self._run_job_to_completion(params, account=account)  # type: ignore[func-returns-value]
         except InsightsJobTooLarge as exc:
             if days <= min_days:
                 raise RuntimeError(f"Insights job for {since} - {until} failed: {exc}") from exc
@@ -688,8 +759,149 @@ class AdsInsightStream(Stream):
             return
         if job is None:
             return  # skipped for a known non-retryable request issue
-        yield from self._iter_job_results_with_retry(
-            job=job,
-            since=params["time_range"]["since"],
-            until=params["time_range"]["until"],
-        )
+        sent = False
+        try:
+            for row in self._iter_job_results_with_retry(
+                job=job,
+                since=params["time_range"]["since"],
+                until=params["time_range"]["until"],
+            ):
+                sent = True
+                yield row
+        except FacebookRequestError as err:
+            if not taken or sent:
+                raise
+            # A job started ahead whose results Meta no longer serves: run it again.
+            self.logger.warning("Results of the job started ahead for %s - %s failed (%s); running it again.", since, until, err)
+            job = self._run_job_to_completion(params, account=account)
+            if job is not None:
+                yield from self._iter_job_results_with_retry(job=job, since=params["time_range"]["since"], until=params["time_range"]["until"])
+
+
+class JobCancelled(Exception):
+    """The tap is finishing: a job started ahead stops waiting."""
+
+
+def interleave(
+    producers: list[tuple[t.Any, t.Callable[[], t.Iterable[t.Any]]]],
+    workers: int,
+    wrap: t.Callable[[t.Any, BaseException], BaseException],
+) -> t.Iterator[t.Any]:
+    """Every producer's items, `workers` producers at a time (in order of the list), through a
+    bounded queue to the calling thread. The first producer to fail stops the others; its error,
+    through wrap(label, error), is raised here."""
+    rows: queue.Queue = queue.Queue(maxsize=PARALLEL_QUEUE_ROWS)
+    stop = threading.Event()
+    done = object()
+
+    def put(item: t.Any) -> None:
+        while not stop.is_set():
+            try:
+                rows.put(item, timeout=1)
+                return
+            except queue.Full:
+                continue
+
+    def read(label: t.Any, produce: t.Callable[[], t.Iterable[t.Any]]) -> None:
+        try:
+            for row in produce():
+                if stop.is_set():
+                    return
+                put(row)
+        except BaseException as exc:  # noqa: BLE001 - handed to the calling thread
+            put(AccountReadFailed(label, exc))
+        finally:
+            put(done)
+
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="insights")
+    try:
+        for label, produce in producers:
+            pool.submit(read, label, produce)
+        remaining = len(producers)
+        while remaining:
+            item = rows.get()
+            if item is done:
+                remaining -= 1
+            elif isinstance(item, AccountReadFailed):
+                stop.set()
+                raise wrap(item.account_id, item.error) from item.error
+            else:
+                yield item
+    finally:
+        stop.set()
+        pool.shutdown(wait=True, cancel_futures=True)
+
+
+class JobPrefetcher:
+    """Starts the insights jobs of the reports still to come, `workers` at a time, so Meta's
+    async waits overlap the reading of earlier ones. At most `ahead` jobs are started and not
+    yet taken. A job is taken by its key (stream, account, since, until); a key not started yet
+    is the stream's to run itself, so no reader ever waits on one that has not started."""
+
+    def __init__(self, workers: int, ahead: int, logger: t.Any) -> None:
+        self.stop = threading.Event()
+        self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="insights-ahead")
+        self._slots = threading.Semaphore(max(ahead, workers))
+        self._lock = threading.Lock()
+        self._futures: dict[tuple, t.Any] = {}
+        self._claimed: set[tuple] = set()
+        self._planned: set[tuple] = set()
+        self._logger = logger
+        self._thread: threading.Thread | None = None
+        self.taken = 0
+
+    def start(self, plan: list[tuple[tuple, t.Callable[[], t.Any]]]) -> None:
+        self._planned = {key for key, _ in plan}
+        self._thread = threading.Thread(target=self._dispatch, args=(plan,), name="insights-ahead-dispatch", daemon=True)
+        self._thread.start()
+
+    def _dispatch(self, plan: list[tuple[tuple, t.Callable[[], t.Any]]]) -> None:
+        for key, fn in plan:
+            while not self._slots.acquire(timeout=1):
+                if self.stop.is_set():
+                    return
+            with self._lock:
+                if self.stop.is_set() or key in self._claimed:
+                    self._slots.release()
+                    if self.stop.is_set():
+                        return
+                    continue
+                self._futures[key] = self._pool.submit(fn)
+
+    def take(self, key: tuple) -> tuple[bool, t.Any]:
+        """(True, the job) when it was started ahead (its error is raised here), else (False, None)."""
+        with self._lock:
+            future = self._futures.pop(key, None)
+            if future is None:
+                self._claimed.add(key)
+                return False, None
+        if future.cancel():
+            self._slots.release()
+            return False, None
+        try:
+            job = future.result()
+        finally:
+            self._slots.release()
+        self.taken += 1
+        return True, job
+
+    def forget(self, stream_name: str) -> None:
+        """The stream finished: its jobs not taken free their places."""
+        with self._lock:
+            self._claimed.update(k for k in self._planned if k[0] == stream_name)
+            for key in [k for k in self._futures if k[0] == stream_name]:
+                future = self._futures.pop(key)
+                if future.cancel():
+                    self._slots.release()
+                else:
+                    future.add_done_callback(lambda _f: self._slots.release())
+
+    def close(self) -> None:
+        self.stop.set()
+        with self._lock:
+            for future in self._futures.values():
+                future.cancel()
+            self._futures.clear()
+        self._pool.shutdown(wait=True, cancel_futures=True)
+        if self._thread is not None:
+            self._thread.join(timeout=5)
