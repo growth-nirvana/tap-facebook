@@ -30,6 +30,17 @@ Built with the [Meltano Singer SDK](https://sdk.meltano.com).
 A full list of supported settings and capabilities is available by running: `tap-facebook --about`
 
 
+### `ad_account_activities`
+
+Each ad account's activity log (`GET /act_<id>/activities`): `event_type`, `translated_event_type`,
+`event_time` (UTC), `date_time_in_timezone` (the account's time, as Meta words it), `actor_id`,
+`actor_name`, `application_id`, `application_name`, `object_type`, `object_id`, `object_name` and
+`extra_data` (JSON: old and new values). Activities have no id: `activity_key` (the key) is a hash of
+the account, `event_time`, `event_type`, `object_id` and `extra_data`. The window comes from
+`stream_windows.ad_account_activities`: `{"history": true}` reads everything Meta keeps (about a
+year), `{"start_date", "end_date"}` those UTC days; without it, the last 30 days. Pages follow Meta's
+cursors, newest first.
+
 ## Installation
 
 ```bash
