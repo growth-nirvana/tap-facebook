@@ -234,6 +234,15 @@ class TapFacebook(Tap):
             required=False,
         ),
         th.Property(
+            "ad_preview_concurrency",
+            th.IntegerType,
+            description=(
+                "ad_previews: preview requests in flight at once (each ad is one request per "
+                "format). Default 8; 1 reads one at a time."
+            ),
+            required=False,
+        ),
+        th.Property(
             "days_per_job",
             th.IntegerType,
             description=(
