@@ -11,13 +11,17 @@ Reference: https://developers.facebook.com/docs/marketing-api/reference/ad-previ
 from __future__ import annotations
 
 import re
+import threading
 import time
 import typing as t
+from concurrent.futures import ThreadPoolExecutor
 from html import unescape
 
 import requests
 from singer_sdk import typing as th
 from singer_sdk.streams.core import REPLICATION_FULL_TABLE, Stream
+
+from tap_facebook import throttle
 
 if t.TYPE_CHECKING:
     from singer_sdk.helpers.types import Context
@@ -37,6 +41,10 @@ IFRAME_SRC_RE = re.compile(r"""src=["']([^"']+)["']""")
 RETRYABLE_FACEBOOK_CODES = {1, 2, 4, 17, 32, 341, 368, 613}
 MAX_RETRIES = 5
 BASE_BACKOFF_SECONDS = 2
+# Preview requests in flight at once (config ad_preview_concurrency). One at a time, Aprende's 8
+# accounts (2026-12-02, run a02ee6c5) got ~4 previews a second: 36,638 in 2 h 50 m, cut at the
+# job's time limit before the stream ended, nothing kept. Each ad is 5 requests (one per format).
+DEFAULT_PREVIEW_CONCURRENCY = 8
 
 
 class AdPreviewsStream(Stream):
@@ -76,6 +84,35 @@ class AdPreviewsStream(Stream):
         return list(dict.fromkeys(accounts))
 
     @property
+    def _concurrency(self) -> int:
+        return max(1, int(self.config.get("ad_preview_concurrency") or DEFAULT_PREVIEW_CONCURRENCY))
+
+    @property
+    def _session(self) -> requests.Session:
+        """One HTTP session (connection pool) shared by the preview workers."""
+        session = self.__dict__.get("_http")
+        if session is None:
+            session = requests.Session()
+            adapter = requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=max(8, self._concurrency * 2))
+            session.mount("https://", adapter)
+            self.__dict__["_http"] = session
+        return session
+
+    def _mind_usage(self, resp: requests.Response) -> None:
+        """Every worker waits while Meta's usage headers say a limit is close (one gate, so the
+        workers slow down together instead of each hitting the limit)."""
+        wait, why = throttle.pause_before_next_call(resp.headers)
+        gate = self.__dict__.setdefault("_gate", threading.Lock())
+        if wait > 0:
+            with gate:
+                self.logger.warning("Meta usage is high (%s): previews wait %.0f s", why, wait)
+                time.sleep(wait)
+        else:
+            # Wait out a pause another worker is in.
+            with gate:
+                pass
+
+    @property
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.config['access_token']}"}
 
@@ -86,7 +123,7 @@ class AdPreviewsStream(Stream):
     ) -> requests.Response | None:
         for attempt in range(1, MAX_RETRIES + 1):
             try:
-                resp = requests.get(
+                resp = self._session.get(
                     url,
                     headers=self._headers,
                     params=params,
@@ -104,6 +141,7 @@ class AdPreviewsStream(Stream):
                 continue
 
             if resp.ok:
+                self._mind_usage(resp)
                 return resp
 
             error = {}
@@ -120,7 +158,12 @@ class AdPreviewsStream(Stream):
                 or code in RETRYABLE_FACEBOOK_CODES
             )
             if retryable and attempt < MAX_RETRIES:
-                sleep_for = min(BASE_BACKOFF_SECONDS ** attempt, 300)
+                throttled = throttle.is_throttle(code, error.get("error_subcode"), resp.status_code)
+                sleep_for = (
+                    throttle.retry_wait(attempt - 1, throttled=True, headers=resp.headers)
+                    if throttled
+                    else min(BASE_BACKOFF_SECONDS ** attempt, 300)
+                )
                 self.logger.warning(
                     "Retryable Facebook error %s (code=%s) on %s. "
                     "Sleeping %ss before retry %d/%d.",
@@ -191,22 +234,37 @@ class AdPreviewsStream(Stream):
                 account_id, ad_formats,
             )
             ad_count = 0
-            for ad in self._iter_ads(account_id):
-                ad_count += 1
-                for ad_format in ad_formats:
-                    preview = self._get_preview(ad["id"], ad_format)
-                    if preview is None:
-                        continue
-                    yield {
-                        "account_id": account_id,
-                        "ad_id": ad["id"],
-                        "ad_name": ad.get("name"),
-                        "effective_status": ad.get("effective_status"),
-                        "ad_format": ad_format,
-                        "preview_url": preview["preview_url"],
-                        "preview_iframe_html": preview["preview_iframe_html"],
-                        "run_id": run_id,
-                    }
+            # A page of ads (200) at a time: its (ad, format) previews are fetched
+            # ad_preview_concurrency at once; rows come out in the same order as before.
+            with ThreadPoolExecutor(max_workers=self._concurrency, thread_name_prefix="preview") as pool:
+                for ads in _pages(self._iter_ads(account_id), 200):
+                    ad_count += len(ads)
+                    jobs = [(ad, f) for ad in ads for f in ad_formats]
+                    previews = pool.map(lambda job: self._get_preview(job[0]["id"], job[1]), jobs)
+                    for (ad, ad_format), preview in zip(jobs, previews):
+                        if preview is None:
+                            continue
+                        yield {
+                            "account_id": account_id,
+                            "ad_id": ad["id"],
+                            "ad_name": ad.get("name"),
+                            "effective_status": ad.get("effective_status"),
+                            "ad_format": ad_format,
+                            "preview_url": preview["preview_url"],
+                            "preview_iframe_html": preview["preview_iframe_html"],
+                            "run_id": run_id,
+                        }
             self.logger.info(
                 "Processed %d ads for account %s", ad_count, account_id,
             )
+
+
+def _pages(items: t.Iterable[dict], size: int) -> t.Iterator[list[dict]]:
+    page: list[dict] = []
+    for item in items:
+        page.append(item)
+        if len(page) >= size:
+            yield page
+            page = []
+    if page:
+        yield page
