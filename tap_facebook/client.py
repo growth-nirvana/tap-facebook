@@ -34,9 +34,14 @@ class FacebookStream(RESTStream):
     # Class variable to store the run_id shared across all streams
     _shared_run_id = None
 
-    # Rows asked for per page. Halved (down to 1) for the rest of an account when Meta answers
-    # "Please reduce the amount of data you're asking for" (throttle.wants_smaller_page).
+    # Rows asked for per page. Halved (down to 1) when Meta answers "Please reduce the amount of
+    # data you're asking for" (throttle.wants_smaller_page), then doubled back toward page_size
+    # after PAGE_GROW_AFTER pages in a row that Meta answered. A page that stays small for the
+    # rest of the account costs the same ~0.4 s per request for a 25th of the rows: UAG's
+    # creatives (aria_88, 2026-12-01) ran 3 h at one row a page, four runs in a row, and never
+    # finished; the same stream had finished in 15 minutes at full pages the day before.
     page_size = 25
+    PAGE_GROW_AFTER = 3
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -249,6 +254,7 @@ class FacebookStream(RESTStream):
                 if self._ask_for_less(prepared_request, exc.response):
                     continue
                 raise
+            self._page_answered()
             wait, why = throttle.pause_before_next_call(response.headers)
             if wait > 0:
                 self.logger.warning("Meta usage is high (%s): waiting %.0f s before the next call", why, wait)
@@ -258,6 +264,23 @@ class FacebookStream(RESTStream):
     @property
     def page_limit(self) -> int:
         return int(self.__dict__.get("_page_limit") or self.page_size)
+
+    def _page_answered(self) -> None:
+        """A page Meta answered: after PAGE_GROW_AFTER in a row at a reduced size, ask for twice
+        as many rows again (never more than page_size). A page that is still too much halves
+        again (_ask_for_less), so one heavy stretch of rows costs a few extra calls, not the
+        rest of the account at a tiny page."""
+        limit = self.__dict__.get("_page_limit")
+        if not limit or limit >= self.page_size:
+            return
+        answered = self.__dict__.get("_pages_answered", 0) + 1
+        if answered < self.PAGE_GROW_AFTER:
+            self.__dict__["_pages_answered"] = answered
+            return
+        bigger = min(self.page_size, limit * 2)
+        self.__dict__["_page_limit"] = bigger
+        self.__dict__["_pages_answered"] = 0
+        self.logger.info("Meta answered %d pages of %d rows: asking for %d again for account %s", answered, limit, bigger, self.current_account_id)
 
     def _ask_for_less(self, prepared_request: requests.PreparedRequest, response: requests.Response | None) -> bool:
         """Halve the request's page size when Meta answered "reduce the amount of data"; False
@@ -278,6 +301,7 @@ class FacebookStream(RESTStream):
         query["limit"] = str(smaller)
         prepared_request.prepare_url(urlunparse(url._replace(query=urlencode(query))), None)
         self.__dict__["_page_limit"] = smaller
+        self.__dict__["_pages_answered"] = 0
         self.logger.warning(
             "Meta asked for less data on %s (code 1: %s): pages of %d rows instead of %d for account %s",
             url.path,
@@ -306,6 +330,7 @@ class FacebookStream(RESTStream):
             self.logger.info("Starting to process account: %s", account_id)
             self._current_account_id = account_id
             self.__dict__.pop("_page_limit", None)  # each account starts from the full page size
+            self.__dict__.pop("_pages_answered", None)
             
             # Get the current run_id
             current_run_id = self.run_id

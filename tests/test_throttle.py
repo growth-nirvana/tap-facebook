@@ -129,7 +129,7 @@ def test_creatives_ask_for_less_until_meta_answers_and_ride_out_limits(monkeypat
 
     big = [limit for account, limit in meta.calls if account == "248608581198974"]
     assert big[:3] == [25, 12, 6]  # halved twice, then answered
-    assert set(big[3:]) == {6}  # the account's later pages stay small
+    assert set(big[3:]) == {6}  # 15 rows: done in three pages of 6, before it grows again
     assert {limit for account, limit in meta.calls if account == "3"} == {25}  # the next account starts full again
 
     # Two waits, both for account 1: the rate limit waited Meta's minute or more, the 5xx seconds.
@@ -154,3 +154,33 @@ def test_a_page_of_one_that_is_still_too_much_is_retried_then_fails(monkeypatch,
         list(stream.get_records(None))
     # 25, 12, 6, 3, 1, then two more tries of the one-row page.
     assert len(meta.calls) == 5 + 2
+
+
+def test_a_reduced_page_grows_back_once_meta_answers_again(monkeypatch, sleeps) -> None:
+    # aria_88 (2026-12-01): one heavy stretch of creatives took account 248608581198974 to a page
+    # of one row for the rest of the account; 3 h runs, four in a row, never finished. Now the
+    # page doubles back after PAGE_GROW_AFTER answered pages.
+    class HeavyStart(FakeMeta):
+        TOTAL = 300
+
+        def send(self, request, **kwargs):
+            url = urlparse(request.url)
+            query = {k: v[0] for k, v in parse_qs(url.query).items()}
+            limit, start = int(query["limit"]), int(query.get("after", 0))
+            self.calls.append(("a", limit))
+            if start < 4 and limit > 1:  # the first rows are too much at any page above one
+                return _response(request.url, 500, {"error": {"code": 1, "message": REDUCE}})
+            rows = [{"id": f"a-{i}", "account_id": "a", "name": f"c{i}"} for i in range(start, min(start + limit, self.TOTAL))]
+            end = start + len(rows)
+            paging = {"cursors": {"after": str(end)}} if end < self.TOTAL else {}
+            return _response(request.url, 200, {"data": rows, "paging": paging})
+
+    meta = HeavyStart()
+    stream = _creatives("5")
+    monkeypatch.setattr(stream.requests_session, "send", meta.send)
+    rows = list(stream.get_records(None))
+    assert len({r["id"] for r in rows}) == 300 and len(rows) == 300  # none lost, none twice
+    limits = [limit for _, limit in meta.calls]
+    assert limits[:5] == [25, 12, 6, 3, 1]
+    assert limits[-1] == 25  # back to full pages
+    assert len(limits) < 40  # not ~300 one-row pages
