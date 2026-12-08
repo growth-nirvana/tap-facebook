@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import queue
+import re
 import threading
 import time
 import typing as t
@@ -78,6 +79,36 @@ INSIGHTS_RETRYABLE_CODES = {368, *throttle.TRANSIENT_CODES, *throttle.THROTTLE_C
 # Meta's "please reduce the amount of data you're asking for" (code 100).
 INSIGHTS_TOO_MUCH_DATA_SUBCODE = 1487534
 INSIGHTS_RESULT_PAGE_SIZE = 500
+
+
+class BadResultPage(Exception):
+    """An insights results page that never came back as a list of row objects."""
+
+
+def bad_result_page(body: t.Any) -> str | None:
+    """Why a results page can't be read as rows, or None when it can."""
+    if not isinstance(body, dict):
+        return f"body is {type(body).__name__}, not an object"
+    data = body.get("data")
+    if not isinstance(data, list):
+        return f"data is {type(data).__name__}, not a list"
+    for index, row in enumerate(data):
+        if not isinstance(row, dict):
+            return f"row {index} is {type(row).__name__}, not an object"
+    return None
+
+
+def describe_body(body: t.Any, limit: int = 600) -> str:
+    """A short, safe description of a page for the log: its keys and the start of its JSON."""
+    if isinstance(body, dict) and isinstance(body.get("paging"), dict):
+        body = {**body, "paging": {k: v for k, v in body["paging"].items() if k not in ("next", "previous")}}
+    try:
+        text = json.dumps(body, default=str)
+    except (TypeError, ValueError):
+        text = repr(body)
+    text = re.sub(r"access_token=[^&\"'\s]+", "access_token=REDACTED", text)
+    keys = sorted(body.keys()) if isinstance(body, dict) else None
+    return f"keys={keys} json={text[:limit]}"
 
 
 def job_windows(
@@ -414,31 +445,57 @@ class AdsInsightStream(Stream):
         since: str,
         until: str,
     ) -> t.Iterator[dict]:
-        """Yield job results with retry for transient Facebook API failures."""
+        """Yield a finished job's rows, one results page at a time.
 
+        A page that fails (a retryable FacebookRequestError) or comes back without a list of row
+        objects is fetched again from the same cursor, so a retry never sends rows twice. A bad
+        page's shape is logged, so what Meta sent is on record.
+        """
+        api = job.get_api_assured()
+        path = (job.get_id_assured(), "insights")
+        after: str | None = None
+        while True:
+            params: dict[str, t.Any] = {"limit": INSIGHTS_RESULT_PAGE_SIZE}
+            if after:
+                params["after"] = after
+            page = self._fetch_result_page(api, path, params, since, until)
+            yield from page["data"]
+            paging = page.get("paging") or {}
+            next_after = (paging.get("cursors") or {}).get("after")
+            if not paging.get("next") or not next_after:
+                return
+            after = next_after
+
+    def _fetch_result_page(self, api: FacebookAdsApi, path: tuple, params: dict, since: str, until: str) -> dict:
+        """One results page whose data is a list of row objects, retried on transient failures."""
         for attempt in range(1, INSIGHTS_RESULT_MAX_RETRIES + 1):
             try:
-                for obj in job.get_result(params={"limit": INSIGHTS_RESULT_PAGE_SIZE}):
-                    yield obj.export_all_data()
-                return
+                body = api.call("GET", path, params=params).json()
             except FacebookRequestError as fb_err:
                 is_retryable, code, message = self._is_retryable_facebook_error(fb_err)
                 if not is_retryable or attempt >= INSIGHTS_RESULT_MAX_RETRIES:
                     raise
-
                 sleep_time = self._retry_wait(attempt, fb_err)
                 self.logger.warning(
                     "Transient error while fetching results for %s - %s (code=%s): %s. "
-                    "Retrying %d/%d after %s seconds.",
-                    since,
-                    until,
-                    code,
-                    message,
-                    attempt,
-                    INSIGHTS_RESULT_MAX_RETRIES,
-                    sleep_time,
+                    "Retrying the page %d/%d after %s seconds.",
+                    since, until, code, message, attempt, INSIGHTS_RESULT_MAX_RETRIES, sleep_time,
                 )
                 time.sleep(sleep_time)
+                continue
+
+            problem = bad_result_page(body)
+            if problem is None:
+                return body
+            self.logger.warning(
+                "Bad results page for %s - %s (after=%s): %s. Body: %s. Retrying the page %d/%d.",
+                since, until, params.get("after"), problem, describe_body(body), attempt, INSIGHTS_RESULT_MAX_RETRIES,
+            )
+            if attempt >= INSIGHTS_RESULT_MAX_RETRIES:
+                raise BadResultPage(f"{problem} for {since} - {until} after {attempt} tries: {describe_body(body)}")
+            time.sleep(self._retry_wait(attempt, None))
+
+        raise RuntimeError("unreachable")
 
 
     def _get_selected_columns(self) -> list[str]:
