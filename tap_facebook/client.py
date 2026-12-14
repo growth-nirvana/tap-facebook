@@ -11,17 +11,18 @@ import time
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 import uuid
 
+import backoff
 import pendulum
 import random
+import requests
 from singer_sdk.authenticators import BearerTokenAuthenticator
 from singer_sdk.exceptions import FatalAPIError, RetriableAPIError
 from singer_sdk.helpers.jsonpath import extract_jsonpath
 from singer_sdk.streams import RESTStream
 
-from tap_facebook import throttle
+from tap_facebook import request_failed, throttle
 
 if t.TYPE_CHECKING:
-    import requests
     from singer_sdk.helpers.types import Context
 
 
@@ -218,6 +219,45 @@ class FacebookStream(RESTStream):
             int: limit
         """
         return 20
+
+    def request_decorator(self, func: t.Callable) -> t.Callable:
+        """singer_sdk's retry of a request, with two changes: one call is retried for at most
+        request_failed.CALL_RETRY_BUDGET_SECONDS in all (20 tries of /me/adaccounts took 74
+        minutes, 2026-12-14), and a call given up on logs a REQUEST FAILED line saying what Meta
+        answered."""
+        return backoff.on_exception(
+            self.backoff_wait_generator,
+            (
+                ConnectionResetError,
+                RetriableAPIError,
+                requests.exceptions.Timeout,
+                requests.exceptions.ConnectionError,
+                requests.exceptions.ChunkedEncodingError,
+                requests.exceptions.ContentDecodingError,
+            ),
+            max_tries=self.backoff_max_tries,
+            max_time=request_failed.CALL_RETRY_BUDGET_SECONDS,
+            on_backoff=self.backoff_handler,
+            on_giveup=self._request_given_up,
+            jitter=self.backoff_jitter,
+        )(func)
+
+    def _request_given_up(self, details: t.Mapping[str, t.Any]) -> None:
+        """Log what Meta answered to the call given up on (request_failed.line)."""
+        exc = details.get("exception")
+        response = getattr(exc, "response", None)
+        error = throttle.error_of(response)
+        self.logger.error(
+            "%s",
+            request_failed.line(
+                stream=self.name,
+                status=getattr(response, "status_code", None),
+                error=error,
+                endpoint_path=request_failed.endpoint(getattr(response, "url", None)),
+                attempts=int(details.get("tries") or 0),
+                seconds=float(details.get("elapsed") or 0.0),
+            ),
+        )
 
     def backoff_wait_generator(self) -> t.Generator[float, t.Any, None]:
         """Waits between tries of a failed request. backoff sends each failure in: a rate limit

@@ -26,7 +26,7 @@ from singer_sdk import typing as th
 
 from singer_sdk.streams.core import REPLICATION_INCREMENTAL, Stream
 
-from tap_facebook import throttle
+from tap_facebook import request_failed, throttle
 
 if t.TYPE_CHECKING:
     from singer_sdk.helpers.types import Context
@@ -302,12 +302,10 @@ class AdsInsightStream(Stream):
         retry_count = 0
         retryable_codes = INSIGHTS_RETRYABLE_CODES
 
+        chain_started = time.monotonic()
         while retry_count < max_retries:
             try:
-                job = account.get_insights(
-                    params=params,
-                    is_async=True,
-                )
+                job = self._start_job(account, params)
                 status = None
                 time_start = time.time()
 
@@ -390,9 +388,14 @@ class AdsInsightStream(Stream):
             except (RuntimeError, FacebookRequestError) as e:
                 if isinstance(e, FacebookRequestError) and e.api_error_subcode() == INSIGHTS_TOO_MUCH_DATA_SUBCODE:
                     raise InsightsJobTooLarge(e.api_error_message()) from e
+                if getattr(e, "given_up", False):
+                    raise  # _start_job retried it already, and said so
                 retry_count += 1
-                if retry_count >= max_retries:
+                spent = time.monotonic() - chain_started
+                if retry_count >= max_retries or spent > request_failed.CALL_RETRY_BUDGET_SECONDS:
                     self.logger.error("Job failed after all retries. Error: %s", str(e))
+                    if isinstance(e, FacebookRequestError):
+                        self._log_request_failed(e, account, params, retry_count, spent)
                     raise
                 sleep_time = self._retry_wait(retry_count, e if isinstance(e, FacebookRequestError) else None)
                 self.logger.warning("Outer retry after error: %s. Retrying %d/%d after %s seconds.",
@@ -400,6 +403,57 @@ class AdsInsightStream(Stream):
                 time.sleep(sleep_time)
 
         raise RuntimeError("Job failed to complete after all retries.")
+
+    def _start_job(self, account: AdAccount, params: dict) -> AdReportRun:
+        """Start an async insights job. Meta answering with a passing error (HTTP 5xx, codes 1 and
+        2, is_transient, a rate limit) is retried with backoff for up to
+        request_failed.CALL_RETRY_BUDGET_SECONDS; anything else, or still failing then, is given
+        up on with a REQUEST FAILED line (FourthRev, 2026-12-14: a 500 code 2 here failed the run
+        without a single retry)."""
+        started = time.monotonic()
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                return account.get_insights(params=params, is_async=True)
+            except FacebookRequestError as fb_err:
+                if fb_err.api_error_subcode() == INSIGHTS_TOO_MUCH_DATA_SUBCODE:
+                    raise
+                retryable, code, message = self._is_retryable_facebook_error(fb_err)
+                wait = self._retry_wait(attempt, fb_err)
+                spent = time.monotonic() - started
+                if not retryable or spent + wait > request_failed.CALL_RETRY_BUDGET_SECONDS:
+                    self._log_request_failed(fb_err, account, params, attempt, spent)
+                    fb_err.given_up = True  # type: ignore[attr-defined]
+                    raise
+                self.logger.warning(
+                    "Starting the insights job for %s - %s failed (code %s): %s. Retry %d in %.0f s.",
+                    params["time_range"]["since"], params["time_range"]["until"], code, message, attempt, wait,
+                )
+                time.sleep(wait)
+
+    def _log_request_failed(self, fb_err: FacebookRequestError, account: AdAccount, params: dict, attempts: int, seconds: float) -> None:
+        """The REQUEST FAILED line for an insights call given up on (request_failed.line)."""
+        status_attr = getattr(fb_err, "http_status", None)
+        status = status_attr() if callable(status_attr) else status_attr
+        context_attr = getattr(fb_err, "request_context", None)
+        context = context_attr() if callable(context_attr) else context_attr
+        path = (context or {}).get("path") if isinstance(context, dict) else None
+        account_id = str(account.get_id() or "")
+        self.logger.error(
+            "%s",
+            request_failed.line(
+                stream=self.name,
+                status=status if isinstance(status, int) else None,
+                error=self._extract_facebook_error_info(fb_err),
+                endpoint_path=request_failed.endpoint(path) or f"/{account_id}/insights",
+                attempts=attempts,
+                seconds=seconds,
+                account_id=account_id.removeprefix("act_") or None,
+                start_date=params.get("time_range", {}).get("since"),
+                end_date=params.get("time_range", {}).get("until"),
+            ),
+        )
 
     def _extract_facebook_error_info(self, fb_err: FacebookRequestError) -> dict:
         """Normalize FacebookRequestError body into an error dict."""
