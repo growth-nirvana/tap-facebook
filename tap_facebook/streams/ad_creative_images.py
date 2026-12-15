@@ -2,6 +2,8 @@
 
 Resolves displayable image URLs for each ad without using the Preview API.
 One row is emitted per image (carousel/dynamic ads may produce multiple rows).
+Each row also carries the ad's words (primary text, headline, description, call
+to action, link), and a carousel card's own headline and description.
 
 Requests are made in bulk per account: one listing of the account's ads, then
 each distinct creative, ad image hash and Instagram media id is read once, up
@@ -20,8 +22,10 @@ from singer_sdk import typing as th
 from singer_sdk.streams.core import REPLICATION_FULL_TABLE, Stream
 
 from tap_facebook.creative_image_resolution import (
+    carousel_card_text,
     collect_image_hashes,
     resolve_creative_images,
+    resolve_creative_text,
 )
 
 if t.TYPE_CHECKING:
@@ -30,7 +34,7 @@ if t.TYPE_CHECKING:
 CREATIVE_FIELDS = (
     "id,name,object_type,image_url,image_hash,thumbnail_url,video_id,"
     "object_story_spec,asset_feed_spec,effective_instagram_media_id,"
-    "source_instagram_media_id"
+    "source_instagram_media_id,body,title,call_to_action_type,link_url"
 )
 
 AD_LIST_FIELDS = (
@@ -77,6 +81,17 @@ class AdCreativeImagesStream(Stream):
         th.Property("image_width", th.IntegerType),
         th.Property("image_height", th.IntegerType),
         th.Property("is_primary", th.BooleanType),
+        th.Property("primary_text", th.StringType),
+        th.Property("headline", th.StringType),
+        th.Property("description", th.StringType),
+        th.Property("call_to_action_type", th.StringType),
+        th.Property("link_url", th.StringType),
+        th.Property("text_source", th.StringType),
+        th.Property("primary_text_options", th.StringType),
+        th.Property("headline_options", th.StringType),
+        th.Property("description_options", th.StringType),
+        th.Property("card_headline", th.StringType),
+        th.Property("card_description", th.StringType),
         th.Property("run_id", th.IntegerType),
     ).to_dict()
 
@@ -310,6 +325,9 @@ class AdCreativeImagesStream(Stream):
                     ig_media=ig_media.get(media_id),
                 )
 
+            texts_by_creative = {cid: resolve_creative_text(c) for cid, c in creatives.items()}
+            cards_by_creative = {cid: carousel_card_text(c) for cid, c in creatives.items()}
+
             self.logger.info(
                 "Account %s: %d ads, %d creatives, %d image hashes, %d Instagram media.",
                 account_id,
@@ -326,6 +344,8 @@ class AdCreativeImagesStream(Stream):
                     continue
                 adset = ad.get("adset") or {}
                 campaign = ad.get("campaign") or {}
+                text = texts_by_creative[creative_id]
+                cards = cards_by_creative[creative_id]
                 for image in images_by_creative[creative_id]:
                     image_count += 1
                     yield {
@@ -347,6 +367,10 @@ class AdCreativeImagesStream(Stream):
                         "image_width": image.get("image_width"),
                         "image_height": image.get("image_height"),
                         "is_primary": image["is_primary"],
+                        **text,
+                        "card_headline": None,
+                        "card_description": None,
+                        **cards.get(image.get("image_hash") or "", {}),
                         "run_id": run_id,
                     }
 

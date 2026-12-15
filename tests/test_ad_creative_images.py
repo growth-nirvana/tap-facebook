@@ -71,32 +71,45 @@ import urllib.parse  # noqa: E402
 
 import pytest  # noqa: E402
 
-from tap_facebook.creative_image_resolution import collect_image_hashes  # noqa: E402
+from tap_facebook.creative_image_resolution import (  # noqa: E402
+    carousel_card_text,
+    collect_image_hashes,
+    resolve_creative_text,
+)
 from tap_facebook.streams import ad_creative_images as aci  # noqa: E402
 
 CREATIVES = {
-    "c_img": {"id": "c_img", "object_type": "SHARE", "object_story_spec": {"link_data": {"image_hash": "h1"}}},
+    "c_img": {"id": "c_img", "object_type": "SHARE", "object_story_spec": {"link_data": {
+        "image_hash": "h1", "message": "Estudia online", "name": "Maestría", "description": "Inscríbete",
+        "link": "https://uide.example/m", "call_to_action": {"type": "LEARN_MORE"}}}},
     "c_car": {
         "id": "c_car", "object_type": "SHARE",
-        "object_story_spec": {"link_data": {"image_hash": "h2", "child_attachments": [
-            {"image_hash": "h3"}, {"image_hash": "h4"}, {"image_hash": "h2"}]}},
+        "object_story_spec": {"link_data": {"image_hash": "h2", "message": "Tres programas", "child_attachments": [
+            {"image_hash": "h3", "name": "Card 3", "description": "Desc 3"}, {"image_hash": "h4", "name": "Card 4"},
+            {"image_hash": "h2"}]}},
     },
     "c_vid": {
         "id": "c_vid", "object_type": "VIDEO", "video_id": "v1", "effective_instagram_media_id": "ig1",
         "thumbnail_url": "https://cdn.example/p64x64/v1.jpg",
-        "object_story_spec": {"video_data": {"video_id": "v1", "image_url": "https://cdn.example/poster1.jpg"}},
+        "object_story_spec": {"video_data": {
+            "video_id": "v1", "image_url": "https://cdn.example/poster1.jpg", "message": "Mira el video",
+            "title": "Gerencia en Salud", "call_to_action": {"type": "SIGN_UP", "value": {"link": "https://uide.example/v"}}}},
     },
     "c_vid_thumb": {
         "id": "c_vid_thumb", "object_type": "VIDEO", "video_id": "v2", "thumbnail_url": "https://cdn.example/t2.jpg",
         "object_story_spec": {"video_data": {"video_id": "v2"}},
     },
-    "c_ig_img": {"id": "c_ig_img", "object_type": "PHOTO", "source_instagram_media_id": "ig2"},
+    "c_ig_img": {"id": "c_ig_img", "object_type": "PHOTO", "source_instagram_media_id": "ig2",
+                 "body": "Post text", "title": "Post title", "call_to_action_type": "APPLY_NOW"},
     "c_ig_gone": {"id": "c_ig_gone", "object_type": "PHOTO", "source_instagram_media_id": "ig_gone",
                   "thumbnail_url": "https://cdn.example/t_gone.jpg"},
     "c_hash_missing": {"id": "c_hash_missing", "object_type": "SHARE", "image_hash": "h9",
                        "image_url": "https://cdn.example/fallback.jpg"},
     "c_dyn": {"id": "c_dyn", "object_type": "SHARE", "effective_instagram_media_id": "ig3",
-              "asset_feed_spec": {"images": [{"hash": "h5"}, {"hash": "h6"}]}},
+              "asset_feed_spec": {"images": [{"hash": "h5"}, {"hash": "h6"}],
+                                  "bodies": [{"text": "Body A"}, {"text": "Body B"}, {"text": "Body A"}],
+                                  "titles": [{"text": "Title A"}], "call_to_action_types": ["LEARN_MORE"],
+                                  "link_urls": [{"website_url": "https://uide.example/d"}]}},
     "c_mp4": {"id": "c_mp4", "object_type": "SHARE", "object_story_spec": {"link_data": {"image_hash": "h7"}},
               "thumbnail_url": "https://cdn.example/t7.jpg"},
 }
@@ -220,6 +233,8 @@ def legacy_rows(stream):
                 "image_hash": image.get("image_hash"), "image_url": image["image_url"],
                 "image_source": image["image_source"], "image_width": image.get("image_width"),
                 "image_height": image.get("image_height"), "is_primary": image["is_primary"],
+                **resolve_creative_text(creative), "card_headline": None, "card_description": None,
+                **carousel_card_text(creative).get(image.get("image_hash") or "", {}),
             }
 
 
@@ -292,3 +307,40 @@ def test_adimages_reads_every_page():
     stream = make_stream(graph)
     got = stream._fetch_adimages_by_hash("1", list(ADIMAGES) * 2)
     assert got == ADIMAGES
+
+
+# --- The ad's words come with its images ---
+
+def text_by_ad(rows):
+    keys = ("primary_text", "headline", "description", "call_to_action_type", "link_url", "text_source")
+    return {r["ad_id"]: tuple(r[k] for k in keys) for r in rows}
+
+
+def test_rows_carry_the_ads_words_for_each_media_type():
+    rows = new_rows(make_stream(FakeGraph()))
+    words = text_by_ad(rows)
+    assert words["ad0"] == ("Estudia online", "Maestría", "Inscríbete", "LEARN_MORE", "https://uide.example/m",
+                            "object_story_spec.link_data")  # image
+    assert words["ad2"] == ("Mira el video", "Gerencia en Salud", None, "SIGN_UP", "https://uide.example/v",
+                            "object_story_spec.video_data")  # video
+    assert words["ad1"][0] == "Tres programas"  # carousel
+    assert words["ad8"] == ("Body A", "Title A", None, "LEARN_MORE", "https://uide.example/d",
+                            "asset_feed_spec")  # dynamic / asset feed: the first of each
+    assert words["ad5"] == ("Post text", "Post title", None, "APPLY_NOW", None, "creative")  # existing post
+    assert words["ad4"] == (None, None, None, None, None, None)  # nothing to read
+    dyn = next(r for r in rows if r["ad_id"] == "ad8")
+    assert json.loads(dyn["primary_text_options"]) == ["Body A", "Body B"]
+    assert json.loads(dyn["headline_options"]) == ["Title A"]
+    assert dyn["description_options"] is None
+    assert next(r for r in rows if r["ad_id"] == "ad0")["primary_text_options"] is None  # not an asset feed
+
+
+def test_carousel_cards_keep_their_own_headline():
+    rows = [r for r in new_rows(make_stream(FakeGraph())) if r["ad_id"] == "ad1"]
+    cards = {r["image_hash"]: (r["card_headline"], r["card_description"]) for r in rows}
+    assert cards == {"h2": (None, None), "h3": ("Card 3", "Desc 3"), "h4": ("Card 4", None)}
+
+
+def test_creative_fields_ask_for_the_words():
+    fields = set(aci.CREATIVE_FIELDS.split(","))
+    assert {"object_story_spec", "asset_feed_spec", "body", "title", "call_to_action_type", "link_url"} <= fields
